@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     AGENT_NAME: str = Field(default="Высокотехнологичный сотрудник Bestconsulting")
 
     # === LLM через OpenRouter (единый шлюз) ===
+    # Безопасный режим по умолчанию: приложение работает с базой знаний без LLM.
+    # Для включения внешних моделей требуется явное LLM_ENABLED=true.
+    LLM_ENABLED: bool = Field(default=False)
     OPENROUTER_API_KEY: str = Field(default="")
     OPENROUTER_BASE_URL: str = Field(default="https://openrouter.ai/api/v1")
     
