@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.base import _get_engine
 from app.services.llm_service import LLMService
+from app.config import settings
 from app.services.telegram_service import send_message
 from app.utils.logger import setup_logging
 
@@ -65,6 +66,8 @@ async def _get_next_angle_index(db: AsyncSession) -> int:
 
 
 async def generate_post(llm: LLMService, angle: str) -> str:
+    if not settings.LLM_ENABLED:
+        raise RuntimeError("Генерация постов Дубай отключена: LLM_ENABLED=false")
     result = await llm.generate("openai", [
         {"role": "system", "content": POST_INSTRUCTION},
         {"role": "user", "content": f"Тема сегодняшнего поста: {angle}"},
@@ -74,6 +77,9 @@ async def generate_post(llm: LLMService, angle: str) -> str:
 
 async def run_daily_post():
     """Вызывается планировщиком раз в день — генерирует и публикует один пост в группу."""
+    if not settings.LLM_ENABLED:
+        logger.info("[DubaiJobs] Пропуск: LLM отключён, платная генерация запрещена")
+        return
     Session = _session_maker()
     async with Session() as db:
         try:
@@ -103,6 +109,9 @@ _scheduler_job_added = False
 
 def _ensure_scheduled(scheduler):
     global _scheduler_job_added
+    if not settings.LLM_ENABLED:
+        logger.info("[DubaiJobs] Планировщик не регистрируется: LLM отключён")
+        return
     if _scheduler_job_added:
         return
     from apscheduler.triggers.cron import CronTrigger
@@ -112,6 +121,8 @@ def _ensure_scheduled(scheduler):
 
 
 async def start_daily_posts(db: AsyncSession) -> str:
+    if not settings.LLM_ENABLED:
+        return "Ежедневные посты не запущены: внешняя генерация отключена. Настройки и история сохранены."
     await set_setting(db, "dubai_jobs_enabled", "true")
     from app.services import dzen_service
     dzen_service._ensure_scheduler_started()
@@ -140,6 +151,8 @@ async def status_daily_posts(db: AsyncSession) -> str:
 
 async def test_post_now(db: AsyncSession) -> str:
     """Публикует пост немедленно, вне расписания — для проверки."""
+    if not settings.LLM_ENABLED:
+        return "Тестовый пост не создан: внешняя генерация отключена."
     idx = await _get_next_angle_index(db)
     angle = TOPIC_ANGLES[idx]
     llm = LLMService()
