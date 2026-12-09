@@ -18,7 +18,8 @@ async def health_check():
         "version": "2.2.0",
         "agent": settings.AGENT_NAME,
         "environment": settings.APP_ENV,
-        "orchestrator": "GPT",
+        "orchestrator": "OpenRouter" if settings.LLM_ENABLED else "disabled",
+        "mode": "llm" if settings.LLM_ENABLED else "knowledge_only",
     }
 
 
@@ -35,7 +36,8 @@ async def readiness_check(db: AsyncSession = Depends(get_db)):
         "timestamp": datetime.utcnow().isoformat(),
         "checks": {
             "database": db_status,
-            "llm_orchestrator": "active",
+            "llm_orchestrator": "active" if settings.LLM_ENABLED else "disabled_by_configuration",
+            "knowledge_base": "available",
             "cache": "pending",
         },
     }
