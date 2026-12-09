@@ -1,0 +1,17 @@
+ВАЖНО: ПЕРЕМЕННЫЕ RAILWAY УДАЛЯТЬ НЕ НУЖНО.
+
+Сохраните все существующие переменные: OPENROUTER_API_KEY, TELEGRAM_BOT_TOKEN,
+MAX_API_TOKEN, DATABASE_URL, SECRET_KEY, WEBHOOK_SECRET и остальные настройки.
+
+Добавьте или измените только:
+LLM_ENABLED=false
+
+Новый код сохранит работу сайта, базы знаний, каналов Telegram/MAX и локального поиска,
+но не будет отправлять запросы к GPT/DeepSeek/Claude/Qwen и веб-поиску через OpenRouter.
+
+Проверьте после деплоя /api/v1/health/:
+mode = knowledge_only
+orchestrator = disabled
+
+Этот флаг блокирует запросы только этого приложения. Если тот же API-ключ используется
+другим сервисом, этот архив не может остановить тот сторонний сервис.
