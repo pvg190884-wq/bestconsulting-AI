@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 
 from app.services.llm_service import LLMService
+from app.config import settings
 from app.services.founder_service import FounderService
 from app.services.document_generator import build_xlsx, build_pptx, build_pdf
 from app.services import dzen_service
@@ -242,8 +243,9 @@ class ChatService:
         return final_result
 
     async def _generate_creative(self, messages: list[dict]) -> str:
-        """Генерация для группы В (личное общение) — DeepSeek с fallback на openai,
-        обе ветки умеют самостоятельно запрашивать веб-поиск."""
+        """Генерация для группы В. В локальном режиме внешние вызовы запрещены."""
+        if not settings.LLM_ENABLED:
+            return "Внешние ИИ-модели и поиск сейчас отключены. Я могу искать только в подтверждённой базе знаний."
         api_key = getattr(self.llm, "api_key", None)
         base_url = getattr(self.llm, "base_url", None) or "https://openrouter.ai/api/v1"
 
@@ -396,6 +398,17 @@ class ChatService:
                 await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text)
                 return {"response": response_text, "model_used": "system", "session_id": session_id, "group": group}
 
+            if not settings.LLM_ENABLED:
+                response_text = (
+                    f"Файл «{filename}» прочитан локально; извлечено {len(extracted_text)} символов. "
+                    "Внешний GPT-анализ отключён, поэтому автоматическое резюме не создавалось. "
+                    "Текст сохранён в контексте последнего документа и доступен для локального поиска. "
+                    "Чтобы добавить его в постоянную базу знаний, отправьте команду «запомни документ»."
+                )
+                await self.dialog.save_message(db, session_id, client_id, channel, "user", f"[Файл: {filename}] {caption}".strip())
+                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="knowledge-only", tokens_used=0)
+                return {"response": response_text, "model_used": "knowledge-only", "session_id": session_id, "group": group}
+
             question = caption.strip() if caption and caption.strip() else "Проанализируй содержимое документа детально: перечисли ВСЕ пункты, даты и названия без сокращений."
             system_msg = self.system_prompt + "\n\n" + GROUP_CONTEXT.get(group, "")
             messages = [
@@ -433,6 +446,230 @@ class ChatService:
                 "model_used": "error", "session_id": session_id, "group": None,
             }
 
+    async def _process_knowledge_only(
+        self, db: AsyncSession, client_id: str, channel: str, message: str,
+        group: str | None, history: list[dict], start_time: float, session_id: str,
+    ) -> dict:
+        """Безопасный режим: БД, правила и поиск по локальной KB; никаких LLM/веб-вызовов."""
+        if not group:
+            if not history:
+                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", IDENTIFICATION_QUESTION)
+                return {
+                    "response": IDENTIFICATION_QUESTION,
+                    "model_used": "system",
+                    "processing_time": round(time.time() - start_time, 3),
+                    "session_id": session_id,
+                    "group": None,
+                    "requires_identification": True,
+                }
+            group = await self._detect_group_advanced(db, message)
+            if not group:
+                group = "B"
+            await self.dialog.set_client_group(db, client_id, group)
+
+        await self._maybe_learn_style(db, client_id, message)
+
+        # Keep the existing document-verification workflow for Group A.
+        pending_doc = await self.dialog.get_pending_document(db, client_id)
+        if pending_doc:
+            if message.strip().lower() in ["да", "yes", "подтверждаю", "верно"]:
+                res = await self.founder.save_founder_knowledge(
+                    db, pending_doc["text"],
+                    title=f"Документ от группы А: {pending_doc.get('filename') or 'без файла'}",
+                )
+                await self.dialog.clear_pending_document(db, client_id)
+                if res.get("success"):
+                    response_text = f"Документ подтверждён и сохранён в базу знаний. ID: {res['id']}."
+                else:
+                    response_text = f"Не удалось сохранить документ: {res.get('error', 'ошибка базы данных')}"
+                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
+                return {
+                    "response": response_text, "model_used": "system",
+                    "processing_time": round(time.time() - start_time, 3),
+                    "session_id": session_id, "group": group,
+                }
+            await self.dialog.clear_pending_document(db, client_id)
+
+        # Escalations are deterministic business rules and remain available without an LLM.
+        from app.services.escalation_service import detect_escalation, create_escalation, EscalationPriority
+        pending_escalation = await self.dialog.get_pending_escalation(db, client_id)
+        if pending_escalation:
+            await self.dialog.set_client_contacts(db, client_id, {"info": message, "provided_at": time.time()})
+            await self.dialog.clear_pending_escalation(db, client_id)
+            previous_user_messages = [h["content"] for h in history[-5:] if h["role"] == "user"]
+            context_summary = " | ".join(previous_user_messages)[:400] if previous_user_messages else "Запрос через чат-бот"
+            esc = await create_escalation(
+                db=db, session_id=session_id, client_id=client_id, channel=channel,
+                trigger_reason=pending_escalation["reason"],
+                trigger_message=context_summary,
+                context_summary=f"Потребность клиента: {context_summary}",
+                recommendation=f"Контакты для связи: {message[:200]}",
+                priority=EscalationPriority(pending_escalation["priority"]),
+                group=pending_escalation["group"],
+            )
+            response_text = "Спасибо! Контакты сохранены, запрос передан руководителю."
+            await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+            await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="escalation", tokens_used=0)
+            return {
+                "response": response_text, "model_used": "escalation",
+                "processing_time": round(time.time() - start_time, 3),
+                "session_id": session_id, "group": group,
+                "escalation": True, "escalation_id": esc.id,
+            }
+
+        needs_escalation, escalation_reason, escalation_priority = (False, "", None)
+        if group != "FOUNDER":
+            needs_escalation, escalation_reason, escalation_priority = detect_escalation(message, group or "B")
+        if needs_escalation:
+            contacts = await self.dialog.get_client_contacts(db, client_id)
+            if not contacts or not contacts.get("info"):
+                await self.dialog.set_pending_escalation(db, client_id, {
+                    "reason": escalation_reason,
+                    "priority": escalation_priority.value,
+                    "group": group,
+                })
+                response_text = "Ваш запрос требует внимания руководителя. Оставьте контакты для связи (имя, телефон или email)."
+                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
+                return {
+                    "response": response_text, "model_used": "system",
+                    "processing_time": round(time.time() - start_time, 3),
+                    "session_id": session_id, "group": group,
+                    "awaiting_contacts": True,
+                }
+
+        # Knowledge ingestion remains local and does not require GPT.
+        if self._is_remember_request(message):
+            content = self._extract_remember_content(message)
+            if self._references_document(message):
+                last_doc = await self.dialog.get_last_document(db, client_id)
+                if last_doc and last_doc.get("text"):
+                    content = last_doc["text"]
+            if group == "FOUNDER":
+                res = await self.founder.save_founder_knowledge(db, content)
+                response_text = (
+                    f"Знание сохранено в базу. ID: {res['id']}."
+                    if res.get("success") else f"Не удалось сохранить знание: {res.get('error', 'ошибка базы данных')}"
+                )
+            elif group == "A":
+                await self.dialog.set_pending_document(db, client_id, {"text": content, "filename": None})
+                response_text = "Это официальный подписанный документ? Ответьте «да» для подтверждения сохранения в базу знаний."
+            else:
+                response_text = "Пополнять базу знаний могут основатель и уполномоченные участники группы А с подтверждением документа."
+            await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+            await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
+            return {
+                "response": response_text, "model_used": "system",
+                "processing_time": round(time.time() - start_time, 3),
+                "session_id": session_id, "group": group,
+            }
+
+        # A few operational commands remain available without model generation.
+        if group == "FOUNDER":
+            cmd, arg = self.founder.parse_command(message)
+            if self._is_who_am_i(message):
+                response_text = "Вы — Павлов Вадим Геннадьевич, основатель и руководитель Bestconsulting."
+            elif cmd == "/задача":
+                if not arg:
+                    response_text = "Укажите текст поручения. Пример: /задача проверить базу знаний."
+                else:
+                    res = await self.founder.create_task(db, arg[:200], arg)
+                    response_text = f"Поручение создано: {res['title']} (ID: {res['id']})." if res.get("success") else f"Не удалось создать поручение: {res.get('error', 'ошибка БД')}"
+            elif cmd == "/отчет":
+                stats = await self.founder.get_stats(db)
+                response_text = (
+                    f"Отчёт базы (без GPT):\n"
+                    f"Контакты: {stats.get('total_clients', 0)}\n"
+                    f"По группам: {stats.get('by_group', {})}\n"
+                    f"По каналам: {stats.get('by_channel', {})}\n"
+                    f"Эскалаций за неделю: {stats.get('escalations_week', 0)}\n"
+                    f"Записей в базе знаний: {stats.get('knowledge_items', 0)}"
+                )
+            elif cmd == "/база":
+                if not arg:
+                    response_text = "Укажите текст для сохранения. Пример: /база Новый тариф — 35 000 руб."
+                else:
+                    res = await self.founder.save_founder_knowledge(db, arg)
+                    response_text = f"Запись сохранена в базу. ID: {res['id']}." if res.get("success") else f"Ошибка сохранения: {res.get('error', 'ошибка БД')}"
+            elif cmd == "/подписчики":
+                stats = await self.founder.get_stats(db)
+                by_ch = stats.get("by_channel", {})
+                response_text = f"Подписчики: Telegram — {by_ch.get('telegram', 0)}, MAX — {by_ch.get('max', 0)}, всего — {stats.get('total_clients', 0)}."
+            elif cmd == "/контакты":
+                filter_group = arg.strip() if arg else ""
+                sql = text("SELECT client_id, channel, client_group FROM clients WHERE (:g = '' OR client_group = :g) ORDER BY created_at DESC LIMIT 20")
+                result = await db.execute(sql, {"g": filter_group})
+                rows = result.mappings().all()
+                response_text = "Контакты:\n" + "\n".join(
+                    f"• {r['client_id']} | {r['channel']} | группа: {r['client_group'] or '—'}" for r in rows
+                ) if rows else "Контакты не найдены."
+            elif cmd == "/ютуб":
+                response_text = "Интеграция YouTube пока не настроена."
+            elif cmd == "/дзен_стоп":
+                response_text = await dzen_service.stop_series(db)
+            elif cmd == "/дзен_статус":
+                response_text = await dzen_service.status_series(db)
+            elif cmd == "/дубай_стоп":
+                response_text = await dubai_jobs_service.stop_daily_posts(db)
+            elif cmd == "/дубай_статус":
+                response_text = await dubai_jobs_service.status_daily_posts(db)
+            elif cmd in {"/дзен_старт", "/дубай_старт", "/дубай_тест", "/дзен_тест", "/статья", "/доклад", "/медиа"}:
+                response_text = (
+                    "Генеративные функции временно отключены для защиты бюджета. "
+                    "Расписание и база знаний сохранены; создание новых текстов/докладов через ИИ не запускается."
+                )
+            elif cmd in {"/помощь", "/help", "/start"}:
+                response_text = (
+                    "Агент работает в режиме локальной базы знаний. Доступны поиск по сохранённым знаниям, "
+                    "сохранение знаний командой «запомни …», проверка статуса и остановка фоновых серий. "
+                    "GPT и поиск по общедоступным источникам отключены."
+                )
+            else:
+                response_text = None
+        else:
+            response_text = None
+
+        # If a question refers to the last uploaded document, search its extracted text locally.
+        if not response_text and self._references_document(message):
+            last_doc = await self.dialog.get_last_document(db, client_id)
+            if last_doc and last_doc.get("text"):
+                doc_text = last_doc["text"]
+                words = [w.lower().strip(".,!?():;«»\"'") for w in message.split()]
+                keywords = [w for w in words if len(w) >= 4 and w not in STOPWORDS][:8]
+                lines = [line.strip() for line in doc_text.splitlines() if line.strip()]
+                matched = [line for line in lines if any(k in line.lower() for k in keywords)] if keywords else []
+                excerpt = "\n".join(matched[:20]) if matched else doc_text[:3000]
+                response_text = f"Найдено в последнем документе (без ИИ-обработки):\n\n{excerpt[:5000]}"
+
+        # Lexical full-text lookup in verified knowledge items. No embeddings or web search.
+        if not response_text:
+            knowledge_text = await self._fetch_knowledge(db, message, group)
+            if knowledge_text:
+                response_text = (
+                    "Найдены совпадения в подтверждённой базе знаний. Ниже приведены фрагменты "
+                    "исходных записей без генеративной переработки:\n\n" + knowledge_text
+                )
+            else:
+                response_text = (
+                    "Агент работает, но GPT и поиск по общедоступным источникам сейчас отключены. "
+                    "В подтверждённой базе знаний не найдено подходящего материала. "
+                    "Могу ответить только по сохранённым в базе сведениям; для внешней информации "
+                    "нужно обратиться к специалисту."
+                )
+
+        await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+        await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="knowledge-only", tokens_used=0)
+        return {
+            "response": response_text,
+            "model_used": "knowledge-only",
+            "processing_time": round(time.time() - start_time, 3),
+            "session_id": session_id,
+            "group": group,
+            "llm_disabled": True,
+        }
+
     # ---------- Основной обработчик ----------
 
     async def _process(self, db: AsyncSession, client_id: str, channel: str, message: str) -> dict:
@@ -450,6 +687,11 @@ class ChatService:
                 group = "FOUNDER"
                 await self.dialog.set_client_group(db, client_id, "FOUNDER")
                 logger.info(f"[Chat] Основатель идентифицирован: {client_id}")
+
+            if not settings.LLM_ENABLED:
+                return await self._process_knowledge_only(
+                    db, client_id, channel, message, group, history, start_time, session_id
+                )
 
             if group == "FOUNDER":
                 return await self._process_founder(db, client_id, channel, message, history, start_time, session_id)
