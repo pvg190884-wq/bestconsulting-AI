@@ -1,4 +1,4 @@
-"""Chat API — живой диалог с GPT-оркестратором."""
+"""Chat API — диалог с локальной базой знаний при выключенных внешних LLM."""
 import time
 import traceback
 from fastapi import APIRouter, Depends
