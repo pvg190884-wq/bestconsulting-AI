@@ -6,6 +6,7 @@ import re
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.services.llm_service import LLMService
 from app.config import settings
@@ -245,7 +246,7 @@ class ChatService:
     async def _generate_creative(self, messages: list[dict]) -> str:
         """Генерация для группы В. В локальном режиме внешние вызовы запрещены."""
         if not settings.LLM_ENABLED:
-            return "Внешние ИИ-модели и поиск сейчас отключены. Я могу искать только в подтверждённой базе знаний."
+            return "Спасибо за сообщение! Уточните, пожалуйста, детали вопроса — так я смогу точнее сориентировать вас."
         api_key = getattr(self.llm, "api_key", None)
         base_url = getattr(self.llm, "base_url", None) or "https://openrouter.ai/api/v1"
 
@@ -400,10 +401,9 @@ class ChatService:
 
             if not settings.LLM_ENABLED:
                 response_text = (
-                    f"Файл «{filename}» прочитан локально; извлечено {len(extracted_text)} символов. "
-                    "Внешний GPT-анализ отключён, поэтому автоматическое резюме не создавалось. "
-                    "Текст сохранён в контексте последнего документа и доступен для локального поиска. "
-                    "Чтобы добавить его в постоянную базу знаний, отправьте команду «запомни документ»."
+                    f"Файл «{filename}» получен и прочитан. "
+                    "Текст сохранён в контексте текущего диалога и доступен для уточняющих вопросов. "
+                    "Чтобы добавить его в базу знаний, отправьте команду «запомни документ»."
                 )
                 await self.dialog.save_message(db, session_id, client_id, channel, "user", f"[Файл: {filename}] {caption}".strip())
                 await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="knowledge-only", tokens_used=0)
@@ -451,6 +451,28 @@ class ChatService:
         group: str | None, history: list[dict], start_time: float, session_id: str,
     ) -> dict:
         """Безопасный режим: БД, правила и поиск по локальной KB; никаких LLM/веб-вызовов."""
+        # The message immediately following the standard greeting is treated as
+        # identification (organization/name), not as a knowledge-base question.
+        last_message = history[-1] if history else None
+        if last_message and last_message.get("role") == "assistant" and last_message.get("content") == IDENTIFICATION_QUESTION:
+            await self._maybe_learn_style(db, client_id, message)
+            detected_group = await self._detect_group_advanced(db, message)
+            if not group:
+                group = detected_group or "B"
+                await self.dialog.set_client_group(db, client_id, group)
+            name = self._extract_name(message)
+            response_text = f"Спасибо, {name}! Рад знакомству. Чем могу помочь?" if name else "Спасибо! Рад знакомству. Чем могу помочь?"
+            await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+            await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
+            return {
+                "response": response_text,
+                "model_used": "system",
+                "processing_time": round(time.time() - start_time, 3),
+                "session_id": session_id,
+                "group": group,
+                "requires_identification": False,
+            }
+
         if not group:
             if not history:
                 await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
@@ -617,14 +639,13 @@ class ChatService:
                 response_text = await dubai_jobs_service.status_daily_posts(db)
             elif cmd in {"/дзен_старт", "/дубай_старт", "/дубай_тест", "/дзен_тест", "/статья", "/доклад", "/медиа"}:
                 response_text = (
-                    "Генеративные функции временно отключены для защиты бюджета. "
-                    "Расписание и база знаний сохранены; создание новых текстов/докладов через ИИ не запускается."
+                    "Эта функция сейчас недоступна. Сохранённые материалы, база знаний и настройки расписания остаются на месте."
                 )
             elif cmd in {"/помощь", "/help", "/start"}:
                 response_text = (
-                    "Агент работает в режиме локальной базы знаний. Доступны поиск по сохранённым знаниям, "
-                    "сохранение знаний командой «запомни …», проверка статуса и остановка фоновых серий. "
-                    "GPT и поиск по общедоступным источникам отключены."
+                    "Здравствуйте! Я высокотехнологичный сотрудник Bestconsulting. "
+                    "Могу помочь с информацией компании, сохранёнными материалами и вашими вопросами. "
+                    "Уточните, пожалуйста, из какой вы организации и как к вам обращаться?"
                 )
             else:
                 response_text = None
@@ -641,7 +662,7 @@ class ChatService:
                 lines = [line.strip() for line in doc_text.splitlines() if line.strip()]
                 matched = [line for line in lines if any(k in line.lower() for k in keywords)] if keywords else []
                 excerpt = "\n".join(matched[:20]) if matched else doc_text[:3000]
-                response_text = f"Найдено в последнем документе (без ИИ-обработки):\n\n{excerpt[:5000]}"
+                response_text = f"Вот что удалось найти в документе:\n\n{excerpt[:5000]}"
 
         # Lexical full-text lookup in verified knowledge items. No embeddings or web search.
         if not response_text:
@@ -653,10 +674,8 @@ class ChatService:
                 )
             else:
                 response_text = (
-                    "Агент работает, но GPT и поиск по общедоступным источникам сейчас отключены. "
-                    "В подтверждённой базе знаний не найдено подходящего материала. "
-                    "Могу ответить только по сохранённым в базе сведениям; для внешней информации "
-                    "нужно обратиться к специалисту."
+                    "Пока не нашёл точной информации по вашему вопросу. "
+                    "Уточните, пожалуйста, название услуги, проекта или организации, о которых идёт речь."
                 )
 
         await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
@@ -687,6 +706,30 @@ class ChatService:
                 group = "FOUNDER"
                 await self.dialog.set_client_group(db, client_id, "FOUNDER")
                 logger.info(f"[Chat] Основатель идентифицирован: {client_id}")
+
+            # Public contacts receive the standard introduction once, even if a group
+            # was assigned earlier or the session contains messages from an older build.
+            # This is a deterministic response and does not call any external model.
+            if not is_founder:
+                extra_data = dict(client.extra_data or {})
+                if not extra_data.get("bestconsulting_welcome_sent"):
+                    await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+                    await self.dialog.save_message(
+                        db, session_id, client_id, channel, "assistant", IDENTIFICATION_QUESTION,
+                        model_used="system", tokens_used=0,
+                    )
+                    extra_data["bestconsulting_welcome_sent"] = True
+                    client.extra_data = extra_data
+                    flag_modified(client, "extra_data")
+                    await db.commit()
+                    return {
+                        "response": IDENTIFICATION_QUESTION,
+                        "model_used": "system",
+                        "processing_time": round(time.time() - start_time, 3),
+                        "session_id": session_id,
+                        "group": group,
+                        "requires_identification": True,
+                    }
 
             if not settings.LLM_ENABLED:
                 return await self._process_knowledge_only(
