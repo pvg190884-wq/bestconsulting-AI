@@ -1,5 +1,5 @@
-"""BestConsulting AI Core v2.2 — GPT Orchestrator
-Единый ИИ-сотрудник. GPT — основной мозг.
+"""BestConsulting AI Core v2.2 — local knowledge mode by default.
+External LLM providers are disabled unless explicitly enabled.
 """
 import time
 import os
@@ -18,8 +18,10 @@ logger = setup_logging()
 
 
 async def _start_background_schedulers():
-    """Регистрирует cron-задачи (Дзен, Дубай) при каждом старте приложения —
-    иначе расписание теряется при каждом передеплое."""
+    """Регистрирует генеративные cron-задачи только при явном включении LLM."""
+    if not settings.LLM_ENABLED:
+        logger.info("⏸ LLM отключён: генеративные планировщики Дзен/Дубай не запускаются")
+        return
     try:
         from app.services import dzen_service, dubai_jobs_service
         dzen_service._ensure_scheduler_started()
@@ -33,7 +35,7 @@ async def _start_background_schedulers():
 async def lifespan(app: FastAPI):
     logger.info("🚀 CANARY-0001 v2.2 запущен")
     logger.info(f"Окружение: {settings.APP_ENV}")
-    logger.info(f"Оркестратор: {settings.OPENAI_MODEL} (OpenRouter)")
+    logger.info(f"Режим агента: {'LLM' if settings.LLM_ENABLED else 'локальная база знаний (LLM отключён)'}")
     try:
         await init_db()
         await run_migrations()
@@ -65,7 +67,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="BestConsulting AI Core",
-    description="Единый ИИ-сотрудник с GPT-оркестрацией, памятью и самообучением.",
+    description="Bestconsulting AI Core. Режим локальной базы знаний; внешние LLM отключены по умолчанию.",
     version="2.2.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.APP_ENV != "production" else None,
@@ -117,5 +119,6 @@ async def root():
         "version": "2.2.0",
         "status": "running",
         "agent": settings.AGENT_NAME,
-        "orchestrator": "GPT",
+        "orchestrator": "OpenRouter" if settings.LLM_ENABLED else "disabled",
+        "mode": "llm" if settings.LLM_ENABLED else "knowledge_only",
     }
