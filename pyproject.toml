@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bestconsulting-ai-core"
 version = "2.2.0"
-description = "Единый ИИ-сотрудник Bestconsulting с GPT-оркестрацией и памятью"
+description = "Агент Bestconsulting с локальной базой знаний и диалоговой историей"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Proprietary"}
