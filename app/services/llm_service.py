@@ -23,7 +23,15 @@ class LLMService:
         }
 
     def is_available(self) -> bool:
-        return bool(self.api_key)
+        # Fail closed: no outbound model or web-search request unless explicitly enabled.
+        return bool(settings.LLM_ENABLED and self.api_key)
+
+    def _ensure_enabled(self, provider: str) -> None:
+        if not settings.LLM_ENABLED:
+            logger.warning("[LLM] Внешние модели отключены (LLM_ENABLED=false); сетевой запрос заблокирован")
+            raise LLMUnavailableException("LLM отключён — режим локальной базы знаний")
+        if not self.api_key:
+            raise LLMUnavailableException(provider)
 
     async def generate(
         self,
@@ -38,8 +46,7 @@ class LLMService:
         Если передан `tools` — модель может вернуть tool_calls вместо финального ответа
         (используется для function calling, например web_search).
         """
-        if not self.is_available():
-            raise LLMUnavailableException("openrouter")
+        self._ensure_enabled(provider)
         model = self.model_map.get(provider, settings.OPENAI_MODEL)
 
         headers = {
@@ -86,8 +93,11 @@ class LLMService:
         Возвращает готовый текст с фактами и источниками — этот текст затем скармливается
         основной модели как результат вызова инструмента web_search.
         """
-        if not self.is_available():
-            return "Поиск недоступен: нет доступа к OpenRouter."
+        if not settings.LLM_ENABLED:
+            logger.info("[LLM] Внешний веб-поиск отключён; запрос не отправлялся")
+            return "Внешний веб-поиск отключён администратором. Используйте подтверждённую базу знаний."
+        if not self.api_key:
+            return "Поиск недоступен: не настроен OpenRouter."
 
         model = self.model_map.get(provider, settings.OPENAI_MODEL)
         online_model = model if model.endswith(":online") else f"{model}:online"
