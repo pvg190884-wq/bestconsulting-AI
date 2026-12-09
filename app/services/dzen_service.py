@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.base import _get_engine
 from app.services.llm_service import LLMService
+from app.config import settings
 from app.services.telegram_service import send_message, send_document
 from app.utils.logger import setup_logging
 
@@ -235,6 +236,8 @@ ARTICLE_INSTRUCTION = (
 
 async def generate_article_for_item(item: dict, llm: LLMService) -> dict:
     """Генерирует статью по одному пункту плана. Возвращает attachments + заголовок."""
+    if not settings.LLM_ENABLED:
+        raise RuntimeError("Генерация Дзен отключена: LLM_ENABLED=false")
     user_prompt = (
         f"Этап {item['stage']} серии, рубрика: «{item['stage_title']}». "
         f"Угол подачи этой конкретной статьи (используй как основу заголовка "
@@ -281,6 +284,9 @@ async def generate_article_for_item(item: dict, llm: LLMService) -> dict:
 
 async def run_daily_batch():
     """Вызывается планировщиком дважды в день — генерирует ARTICLES_PER_DAY статей и шлёт основателю."""
+    if not settings.LLM_ENABLED:
+        logger.info("[Dzen] Пропуск: LLM отключён, платная генерация запрещена")
+        return
     Session = _session_maker()
     async with Session() as db:
         try:
@@ -319,6 +325,9 @@ async def run_daily_batch():
 
 def _ensure_scheduler_started():
     global _scheduler
+    if not settings.LLM_ENABLED:
+        logger.info("[Dzen] Планировщик не запускается: LLM отключён")
+        return
     if _scheduler is not None:
         return
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -332,6 +341,8 @@ def _ensure_scheduler_started():
 
 
 async def start_series(db: AsyncSession) -> str:
+    if not settings.LLM_ENABLED:
+        return "Серия Дзен не запущена: генеративные функции временно отключены. План и сохранённые статьи не удалены."
     await ensure_seeded(db)
     await set_setting(db, "dzen_enabled", "true")
     _ensure_scheduler_started()
