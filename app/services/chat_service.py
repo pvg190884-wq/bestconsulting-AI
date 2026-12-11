@@ -3,6 +3,7 @@ import time
 import traceback
 import json
 import re
+from pathlib import Path
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
@@ -19,13 +20,7 @@ from app.utils.logger import setup_logging
 
 logger = setup_logging()
 
-GROUP_A_ORGS = [
-    "газпром инвест", "газстройпром", "системы управления",
-    "ленгазспецстрой", "стройтранснефтегаз", "газпром", "газ строй",
-]
-
 GROUP_KEYWORDS = {
-    "A": ["газпром", "газстройпром", "системы управления", "ленгазспецстрой", "стройтранснефтегаз", "корпоративн", "ооо", "ао"],
     "B": ["услуг", "лендинг", "сайт", "цена", "заказ", "прайс", "услуга", "стоимость", "калькулятор", "разработка", "дизайн", "seo", "реклама", "контент", "продвижение", "маркетинг"],
     "C": ["семья", "друг", "личн", "знаком", "родственник", "дом", "дружб"],
 }
@@ -61,10 +56,7 @@ STOPWORDS = {
     "на", "по", "из", "от", "до", "за", "при", "уже", "ещё", "тоже", "так",
 }
 
-IDENTIFICATION_QUESTION = (
-    "Здравствуйте! Я высокотехнологичный сотрудник Bestconsulting. "
-    "Уточните, из какой вы организации и представьтесь?"
-)
+IDENTIFICATION_QUESTION = "Здравствуйте! Я высокотехнологичный сотрудник Bestconsulting. Уточните, чем я могу Вам помочь?"
 
 # ---------- Инструмент веб-поиска (function calling) ----------
 # Модель сама решает, вызывать ли его, когда для честного и полного ответа
@@ -94,37 +86,28 @@ WEB_SEARCH_TOOL = {
 }
 
 GROUP_CONTEXT = {
-    "A": (
-        "Клиент Группы А (Корпоративный: Газпром инвест, Газстройпром, Системы управления, "
-        "Ленгазспецстрой, СтройТрансНефтегаз). Стиль: строгий деловой. НЕ предлагать услуги "
-        "Bestconsulting. НЕ брать деньги. Если нужна актуальная информация из интернета — "
-        "используй инструмент web_search. "
-    ),
     "B": (
-        "Клиент Группы Б (Клиент Bestconsulting). Стиль: экспертный/консультационный. Услуги по прайсу. "
-        "Если нужна актуальная информация из интернета — используй инструмент web_search. "
+        "Клиент блока Б (клиент Bestconsulting). Стиль: экспертный, доброжелательный и деловой. "
+        "Отвечай только по утверждённой локальной базе знаний и документации продуктов. Внешний поиск запрещён. "
     ),
     "C": (
         "Клиент Группы В (Личные контакты: семья, друзья). Стиль: тёплый, живой, неформальный личный. "
         "НИКАКИХ продаж, цен и услуг. Можно свободно поддерживать разговор на любые темы "
         "(погода, настроение, общие темы) — это нормальное живое общение, а не консультация. "
-        "Если собеседник спрашивает про актуальные новости, события или факты, которых ты не "
-        "знаешь наверняка — используй инструмент web_search вместо отказа или выдумывания. "
+        "Не используй внешний веб-поиск и не выдумывай факты. "
     ),
     "FOUNDER": (
         "Ты общаешься с ОСНОВАТЕЛЕМ и руководителем компании Bestconsulting — Павлов Вадим Геннадьевич. "
         "Если он спрашивает 'кто я', 'ты знаешь кто я' или подобное — отвечай прямо: он основатель и руководитель Bestconsulting, Вадим Геннадьевич. "
         "Правило передачи менеджеру (эскалация клиентских заказов Группы Б) к тебе НЕ применяется — ты и есть руководитель, "
         "не отвечай фразой 'ваш запрос принят, передам руководителю' на его собственные просьбы. "
-        "Правило верификации документов (требование подтвердить 'это подписанный документ?') относится ТОЛЬКО к клиентам Группы А "
-        "и НИКОГДА не применяется к самому основателю — он может сохранять любую информацию в базу знаний сразу по команде "
+        "Основатель может сохранять любую информацию в базу знаний сразу по команде "
         "«запомни»/«сохрани», без запроса подтверждения о подписи документа. "
         "У тебя ЕСТЬ функции: сохранение информации в базу знаний, приём и анализ файлов (TXT, PDF, Excel, PowerPoint, JPG, PNG), "
         "формирование докладов/презентаций/таблиц через команду /доклад, генерация черновиков статей через /статья, "
         "автоматизированная серия статей для Дзен через /дзен_старт /дзен_стоп /дзен_статус, "
         "ежедневные посты про рынок труда Дубая через /дубай_старт /дубай_стоп /дубай_статус /дубай_тест, "
-        "и поиск актуальной информации в открытых источниках интернета через инструмент web_search "
-        "(вызывай его сам, когда для ответа нужны свежие данные из сети, не отказывайся под предлогом отсутствия доступа к интернету). "
+        "Работай с локальной базой знаний. Открытый веб-поиск для центрального агента отключён. "
         "Стиль: уважительный, оперативный, инициативный. Исполнять все поручения. Докладывать о результатах. "
     ),
 }
@@ -181,6 +164,91 @@ class ChatService:
                 return m.group(1)
         return None
 
+
+    def _extract_client_contact(self, message: str) -> dict:
+        """Извлекает телефон ИЛИ email. Имя не обязательно."""
+        email_match = re.search(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", message, re.IGNORECASE)
+        if email_match:
+            return {"email": email_match.group(0), "phone": ""}
+        phone_match = re.search(r"(?<!\w)(?:\+?\d[\d\s().-]{5,}\d)(?!\w)", message)
+        if phone_match:
+            candidate = phone_match.group(0).strip()
+            digits = re.sub(r"\D", "", candidate)
+            if 7 <= len(digits) <= 15:
+                return {"phone": candidate, "email": ""}
+        return {}
+
+    def _strip_contact_from_text(self, message: str) -> str:
+        value = re.sub(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", " ", message, flags=re.IGNORECASE)
+        value = re.sub(r"(?<!\w)(?:\+?\d[\d\s().-]{5,}\d)(?!\w)", " ", value)
+        return re.sub(r"\s+", " ", value).strip(" ,;:-—")
+
+    def _is_lead_request(self, message: str) -> bool:
+        t = message.lower().replace("ё", "е")
+        explicit = (
+            "с руководител", "связать с руковод", "свяжите меня",
+            "передайте руководител", "позовите руководител", "хочу поговорить с человеком",
+            "живой человек", "оставить заявку", "менеджер",
+        )
+        if any(x in t for x in explicit):
+            return True
+        # A request to pay an existing subscription belongs to support, not sales.
+        if any(x in t for x in ("оплатить подписку", "как оплатить", "не проходит оплата", "пополнить баланс")):
+            return False
+        service_intent = (
+            "заказать", "хочу заказать", "оформить заказ", "нужна разработка",
+            "разработать для меня", "разработать для бизнеса", "под ключ",
+            "индивидуальн", "сделать для моей компании", "создать для моего бизнеса",
+            "заказать индивидуальную услугу", "индивидуальная разработка",
+            "хочу сайт", "нужен сайт", "разработать сайт", "разработка сайта", "сделать сайт",
+            "сайт под ключ", "хочу ai агента", "хочу ии агента", "разработать ai агента",
+            "разработать ии агента", "разработка ai агента", "разработка ии агента",
+            "создать ai агента", "создать ии агента", "заказать ai агента", "заказать ии агента",
+            "создать чат-бота", "создать чатбота",
+        )
+        return any(x in t for x in service_intent)
+
+    def _lead_goal_from_history(self, history: list[dict], current_message: str) -> str:
+        pieces = []
+        for item in (history or [])[-10:]:
+            if item.get("role") == "user":
+                clean = self._strip_contact_from_text((item.get("content") or "").strip())
+                if clean:
+                    pieces.append(clean)
+        clean_current = self._strip_contact_from_text((current_message or "").strip())
+        if clean_current:
+            pieces.append(clean_current)
+        return " | ".join(list(dict.fromkeys(pieces)))[-1200:]
+
+    def _optional_name_from_history(self, history: list[dict], current_message: str) -> str:
+        collected = [str(x.get("content") or "") for x in (history or []) if x.get("role") == "user"]
+        collected.append(current_message or "")
+        return self._extract_name(" ".join(collected)) or ""
+
+    def _has_specific_lead_goal(self, goal: str) -> bool:
+        """Отличает реальную задачу (например, «заказать сайт») от просьбы просто связать с менеджером."""
+        value = (goal or "").lower().replace("ё", "е")
+        generic_patterns = [
+            r"\b(пожалуйста\s+)?свяжите\s+меня\s+(с\s+)?(руководител[еья]|менеджер[ом])\b",
+            r"\b(хочу\s+)?(поговорить|пообщаться)\s+с\s+(руководител[еья]|менеджер[ом]|человеком)\b",
+            r"\b(передайте|позовите|пригласите)\s+(меня\s+к\s+)?(руководител[еья]|менеджер[а])\b",
+            r"\b(хочу\s+)?(связаться|связь)\s+с\s+(руководител[еья]|менеджер[ом])\b",
+            r"\b(хочу\s+)?(заказать|оформить заказ)\b",
+            r"\bиндивидуальн(ую|ая|ой) услугу\b",
+            r"\b(мне нужен|мне нужна|нужен|нужна) менеджер\b",
+            r"\bживой человек\b",
+            r"\b(позвоните|перезвоните) мне\b",
+            r"\b(связаться|связь)\s+с\s+компанией\b",
+        ]
+        for pattern in generic_patterns:
+            value = re.sub(pattern, " ", value)
+        tokens = re.findall(r"[а-яa-z0-9]+", value)
+        meaningful = [x for x in tokens if x not in {
+            "я", "мне", "вы", "мы", "пожалуйста", "хочу", "надо", "нужно",
+            "просто", "меня", "контакт", "связь", "связаться", "заказ",
+        }]
+        return len(meaningful) >= 1
+
     async def _maybe_learn_style(self, db: AsyncSession, client_id: str, message: str):
         name = self._extract_name(message)
         if name:
@@ -195,122 +263,19 @@ class ChatService:
     async def _generate_with_search(
         self, messages: list[dict], provider: str = "openai", temperature: float = 0.2
     ) -> dict:
-        """
-        Вызывает LLM с инструментом web_search. Если модель решает, что ей нужны
-        актуальные данные из интернета — выполняет поиск через OpenRouter (:online)
-        и повторно обращается к модели с результатами поиска для финального ответа.
-        Возвращает dict в том же формате, что и LLMService.generate().
-        """
-        result = await self.llm.generate(
-            provider, messages, temperature=temperature,
-            tools=[WEB_SEARCH_TOOL], tool_choice="auto",
-        )
-
-        tool_calls = result.get("tool_calls")
-        if not tool_calls:
-            return result
-
-        logger.info(f"[Chat] Модель запросила web_search ({len(tool_calls)} вызов(ов))")
-
-        assistant_msg = {"role": "assistant", "content": result.get("content") or "", "tool_calls": tool_calls}
-        followup_messages = messages + [assistant_msg]
-
-        for tc in tool_calls:
-            fn = tc.get("function", {}) or {}
-            name = fn.get("name")
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except Exception:
-                args = {}
-
-            if name == "web_search":
-                query = args.get("query", "")
-                search_result = await self.llm.web_search(query, provider=provider)
-            else:
-                search_result = "Инструмент не поддерживается."
-
-            followup_messages.append({
-                "role": "tool",
-                "tool_call_id": tc.get("id"),
-                "content": search_result,
-            })
-
-        try:
-            final_result = await self.llm.generate(provider, followup_messages, temperature=temperature)
-        except Exception as e:
-            logger.error(f"[Chat] Ошибка финального ответа после веб-поиска: {e}")
-            raise
-
-        return final_result
+        """Генерация без function calling и без открытого веб-поиска."""
+        return await self.llm.generate(provider, messages, temperature=temperature)
 
     async def _generate_creative(self, messages: list[dict]) -> str:
-        """Генерация для группы В. В локальном режиме внешние вызовы запрещены."""
+        """Локальный сценарий личного блока; никаких внешних поисковых инструментов."""
         if not settings.LLM_ENABLED:
-            return "Спасибо за сообщение! Уточните, пожалуйста, детали вопроса — так я смогу точнее сориентировать вас."
-        api_key = getattr(self.llm, "api_key", None)
-        base_url = getattr(self.llm, "base_url", None) or "https://openrouter.ai/api/v1"
-
-        if api_key:
-            try:
-                import httpx
-                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-                async with httpx.AsyncClient(timeout=30.0) as client:
-                    r = await client.post(
-                        f"{base_url}/chat/completions",
-                        headers=headers,
-                        json={
-                            "model": "deepseek/deepseek-chat",
-                            "messages": messages,
-                            "temperature": 0.8,
-                            "tools": [WEB_SEARCH_TOOL],
-                            "tool_choice": "auto",
-                        },
-                    )
-                    r.raise_for_status()
-                    data = r.json()
-                    choice_msg = data["choices"][0]["message"]
-                    tool_calls = choice_msg.get("tool_calls")
-
-                    if not tool_calls:
-                        return choice_msg.get("content") or ""
-
-                    logger.info(f"[Chat] Creative (DeepSeek) запросила web_search ({len(tool_calls)} вызов(ов))")
-                    followup_messages = messages + [{
-                        "role": "assistant",
-                        "content": choice_msg.get("content") or "",
-                        "tool_calls": tool_calls,
-                    }]
-                    for tc in tool_calls:
-                        fn = tc.get("function", {}) or {}
-                        try:
-                            args = json.loads(fn.get("arguments") or "{}")
-                        except Exception:
-                            args = {}
-                        query = args.get("query", "")
-                        search_result = await self.llm.web_search(query, provider="deepseek")
-                        followup_messages.append({
-                            "role": "tool",
-                            "tool_call_id": tc.get("id"),
-                            "content": search_result,
-                        })
-
-                    r2 = await client.post(
-                        f"{base_url}/chat/completions",
-                        headers=headers,
-                        json={"model": "deepseek/deepseek-chat", "messages": followup_messages, "temperature": 0.8},
-                    )
-                    r2.raise_for_status()
-                    return r2.json()["choices"][0]["message"]["content"]
-            except Exception as e:
-                logger.warning(f"[Chat] Creative (DeepSeek) недоступен, fallback: {e}")
-
+            return "Я на связи. Расскажите, чем могу помочь."
         try:
-            result = await self._generate_with_search(messages, provider="openai", temperature=0.8)
+            result = await self.llm.generate("deepseek", messages, temperature=0.8)
             return result.get("content", "")
-        except Exception:
-            return "Извините, не могу сейчас ответить, но обязательно вернусь к разговору чуть позже."
-
-    # ---------- Обработка входящих текстовых сообщений ----------
+        except Exception as e:
+            logger.warning(f"[Chat] Creative generation unavailable: {e}")
+            return "Я на связи. Расскажите, чем могу помочь."
 
     async def process_message(self, db: AsyncSession, client_id: str, channel: str, message: str) -> dict:
         try:
@@ -351,15 +316,25 @@ class ChatService:
                     "model_used": "system", "session_id": session_id, "group": group,
                 }
 
-            if not group:
-                await self.dialog.save_message(db, session_id, client_id, channel, "user", f"[Файл: {filename}]")
-                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", IDENTIFICATION_QUESTION)
-                return {
-                    "response": IDENTIFICATION_QUESTION, "model_used": "system",
-                    "session_id": session_id, "group": None, "requires_identification": True,
-                }
+            if not group or group == "A":
+                group = "B"
+                await self.dialog.set_client_group(db, client_id, group)
 
             await self.dialog.set_last_document(db, client_id, {"text": extracted_text, "filename": filename})
+
+            if not is_founder:
+                extra_data = dict(client.extra_data or {})
+                if not extra_data.get("bestconsulting_welcome_sent_v2"):
+                    welcome = IDENTIFICATION_QUESTION
+                    await self.dialog.save_message(db, session_id, client_id, channel, "user", f"[Файл: {filename}]")
+                    await self.dialog.save_message(db, session_id, client_id, channel, "assistant", welcome, model_used="system", tokens_used=0)
+                    extra_data["bestconsulting_welcome_sent_v2"] = True
+                    client.extra_data = extra_data
+                    flag_modified(client, "extra_data")
+                    await db.commit()
+                    return {"response": welcome, "model_used": "system", "session_id": session_id, "group": group}
+
+
 
             wants_remember = self._is_remember_request(caption)
 
@@ -376,34 +351,15 @@ class ChatService:
                     await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text)
                     return {"response": response_text, "model_used": "system", "session_id": session_id, "group": "FOUNDER"}
 
-                if group == "A":
-                    await self.dialog.set_pending_document(
-                        db, client_id, {"text": extracted_text[:8000], "filename": filename}
-                    )
-                    response_text = (
-                        f"Получен файл «{filename}». Это официальный подписанный документ для базы знаний? "
-                        f"Ответьте «да» для подтверждения."
-                    )
-                    await self.dialog.save_message(db, session_id, client_id, channel, "user", f"[Файл: {filename}] {caption}".strip())
-                    await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text)
-                    return {
-                        "response": response_text, "model_used": "system",
-                        "session_id": session_id, "group": "A", "awaiting_verification": True,
-                    }
-
-                response_text = (
-                    "База знаний пополняется только по официально подтверждённым документам "
-                    "от партнёров группы А или поручениям основателя."
-                )
+                response_text = "Изменять корпоративную базу знаний может только руководитель."
                 await self.dialog.save_message(db, session_id, client_id, channel, "user", f"[Файл: {filename}] {caption}".strip())
                 await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text)
                 return {"response": response_text, "model_used": "system", "session_id": session_id, "group": group}
 
-            if not settings.LLM_ENABLED:
+            if group != "FOUNDER" or not settings.LLM_ENABLED:
                 response_text = (
-                    f"Файл «{filename}» получен и прочитан. "
-                    "Текст сохранён в контексте текущего диалога и доступен для уточняющих вопросов. "
-                    "Чтобы добавить его в базу знаний, отправьте команду «запомни документ»."
+                    f"Файл «{filename}» получен. Я могу помочь разобраться с его содержимым. "
+                    "Напишите, что именно нужно найти или пояснить."
                 )
                 await self.dialog.save_message(db, session_id, client_id, channel, "user", f"[Файл: {filename}] {caption}".strip())
                 await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="knowledge-only", tokens_used=0)
@@ -446,247 +402,358 @@ class ChatService:
                 "model_used": "error", "session_id": session_id, "group": None,
             }
 
+    def _is_public_identity_question(self, message: str) -> bool:
+        t = (message or "").lower().replace("ё", "е").strip(" ?!.\t")
+        phrases = (
+            "ты меня знаешь", "ты меня узнаешь", "ты меня помнишь",
+            "узнаешь меня", "помнишь меня", "кто ты", "как тебя зовут",
+            "что ты за бот", "что ты умеешь",
+        )
+        return any(x in t for x in phrases)
+
+    def _lead_price_note(self, goal: str) -> str:
+        """Только подтверждённые стартовые цены по явно упомянутым услугам."""
+        t = (goal or "").lower().replace("ё", "е")
+        notes = []
+        asks_site = any(x in t for x in ("сайт", "лендинг", "интернет-магазин", "веб-сайт"))
+        asks_ai_agent = any(x in t for x in ("ai-агент", "ai агент", "ии-агент", "ии агент", "чат-бот", "чатбот", "искусственный интеллект"))
+        if asks_site:
+            notes.append("Разработка сайта — от 30 000 ₽.")
+        if asks_ai_agent:
+            notes.append("Разработка AI-агента — от 50 000 ₽.")
+        if "песн" in t or "музыкальн" in t:
+            notes.append("Возможность и стоимость индивидуального заказа песни руководитель уточнит отдельно.")
+        return " ".join(notes)
+
+    def _clean_client_knowledge(self, title: str, content: str) -> str:
+        """Удаляет внутренние заметки и служебные фрагменты перед ответом клиенту."""
+        title_l = (title or "").lower().replace("ё", "е")
+        if any(x in title_l for x in (
+            "правила ответов центрального агента", "передача заявки руководителю",
+            "приемочный самотест", "приёмочный самотест", "веха", "vexa",
+        )):
+            return ""
+
+        text_value = (content or "").strip()
+        if not text_value:
+            return ""
+
+        # Drop internal paragraphs/ sentences; never expose retrieval/debug details.
+        internal_markers = (
+            "веха", "vexa", "приемочный самотест", "приёмочный самотест",
+            "найдены совпадения", "фрагменты исходных записей", "без генеративной переработки",
+            "группа а", "группа б", "группа в", "группа_а", "группа_б", "группа_в",
+            "block_a", "block_b", "block_v", "notify_channels", "knowledge_items",
+            "в коде биллинга", "в изученном биллинге", "переменная ", "backend допускает",
+            "в текущем коде", "технический предел", "служебный", "маршрутизатор",
+        )
+        paragraphs = []
+        for paragraph in re.split(r"\n\s*\n", text_value):
+            kept_sentences = []
+            for sentence in re.split(r"(?<=[.!?])\s+", paragraph.strip()):
+                normalized = sentence.lower().replace("ё", "е")
+                if any(marker in normalized for marker in internal_markers):
+                    continue
+                if re.search(r"\b(?:group|block)\s*[_-]?[abcвб]\b", normalized):
+                    continue
+                kept_sentences.append(sentence.strip())
+            if kept_sentences:
+                paragraphs.append(" ".join(kept_sentences))
+
+        answer = "\n\n".join(paragraphs).strip()
+        answer = re.sub(r"\s+", " ", answer)
+        answer = re.sub(r"(?:===+|---{2,})", "", answer).strip()
+        # A client answer is one relevant knowledge item, not a KB dump.
+        if len(answer) > 2200:
+            cut = answer.rfind(". ", 0, 2200)
+            answer = answer[:cut + 1] if cut > 500 else answer[:2197].rstrip() + "..."
+        return answer
+
+    async def _fetch_client_knowledge(self, db: AsyncSession, query: str) -> str:
+        """Returns one best-matching, public block-B entry; never concatenates KB records."""
+        try:
+            kb_path = Path(__file__).resolve().parents[1] / "knowledge" / "bestconsulting_kb.json"
+            entries = []
+            if kb_path.exists():
+                payload = json.loads(kb_path.read_text(encoding="utf-8"))
+                entries = payload.get("items", [])
+
+            normalized_query = (query or "").lower().replace("ё", "е")
+            q_words = [w for w in re.findall(r"[а-яa-z0-9@._+-]+", normalized_query)
+                       if len(w) >= 3 and w not in STOPWORDS]
+            scored = []
+            for entry in entries:
+                if entry.get("block") != "B":
+                    continue
+                title = str(entry.get("title") or "")
+                content = str(entry.get("content") or "")
+                answer = self._clean_client_knowledge(title, content)
+                if not answer:
+                    continue
+                keys = [str(x).lower().replace("ё", "е") for x in entry.get("keywords", [])]
+                title_l = title.lower().replace("ё", "е")
+                score = 0
+                for key in keys:
+                    key = key.strip()
+                    if len(key) >= 3 and key in normalized_query:
+                        score += 8 if " " in key else 5
+                score += sum(3 for word in q_words if word in title_l)
+                score += sum(1 for word in q_words if word in answer.lower())
+                if score > 0:
+                    scored.append((score, title, answer))
+
+            if scored:
+                scored.sort(key=lambda item: item[0], reverse=True)
+                # Never expose several unrelated records in one response.
+                return scored[0][2]
+
+            # Legacy DB fallback only when the bundled approved pack has no match.
+            # Select candidate rows, then enforce public-block tags and content hygiene.
+            if q_words:
+                conditions = []
+                params = {}
+                for i, word in enumerate(q_words[:8]):
+                    conditions.append(f"(title ILIKE :kw{i} OR original_content ILIKE :kw{i})")
+                    params[f"kw{i}"] = f"%{word}%"
+                sql = text(f"""
+                    SELECT title, original_content, tags
+                    FROM knowledge_items
+                    WHERE verified = true
+                      AND ({' OR '.join(conditions)})
+                      AND (
+                        COALESCE(CAST(tags AS TEXT), '') ILIKE '%группа_b%'
+                        OR COALESCE(CAST(tags AS TEXT), '') ILIKE '%группа_б%'
+                        OR COALESCE(CAST(tags AS TEXT), '') ILIKE '%block_b%'
+                      )
+                    ORDER BY created_at DESC
+                    LIMIT 20
+                """)
+                result = await db.execute(sql, params)
+                rows = result.mappings().all()
+                candidates = []
+                for row in rows:
+                    raw_tags = row.get("tags") or []
+                    tags_text = str(raw_tags).lower()
+                    if any(mark in tags_text for mark in ("группа_а", "группа_a", "block_a", "группа_c", "группа_в", "block_v")):
+                        continue
+                    title = str(row.get("title") or "")
+                    content = str(row.get("original_content") or "")
+                    # Reject old composite records and internal checklists entirely.
+                    legacy_text = (title + "\n" + content).lower().replace("ё", "е")
+                    legacy_markers = (
+                        "vexa", "веха", "самотест", "приемочный", "приёмочный",
+                        "===", "проверка эскалации", "контакты компании bestconsulting",
+                        "стиль группы", "технически имеет разные профили",
+                    )
+                    if len(content) > 3500 or any(marker in legacy_text for marker in legacy_markers):
+                        continue
+                    answer = self._clean_client_knowledge(title, content)
+                    if not answer:
+                        continue
+                    title_l = title.lower().replace("ё", "е")
+                    score = sum(3 for word in q_words if word in title_l)
+                    score += sum(1 for word in q_words if word in answer.lower())
+                    if score > 0:
+                        candidates.append((score, answer))
+                if candidates:
+                    candidates.sort(key=lambda item: item[0], reverse=True)
+                    return candidates[0][1]
+            return ""
+        except Exception as e:
+            logger.warning(f"[Chat] Client knowledge lookup failed: {e}")
+            await db.rollback()
+            return ""
+
+    def _client_fallback(self, message: str) -> str:
+        """A concise next question when a verified answer cannot be selected."""
+        t = (message or "").lower()
+        products = (
+            ("Create Studio", ("create studio", "фотограф", "фото", "тираж", "изображен")),
+            ("Cinema Studio", ("cinema", "видео", "монтаж", "экспорт")),
+            ("Avatar Studio", ("avatar", "аватар", "липсинк", "lip-sync")),
+            ("SmartBestMemo", ("smartbestmemo", "memo", "протокол", "совещан", "встреч")),
+        )
+        for product, terms in products:
+            if any(term in t for term in terms):
+                return f"Уточните, пожалуйста, что именно нужно по {product}: инструкция по работе, настройка функции или решение ошибки?"
+        return "Уточните, пожалуйста, какую услугу или продукт Bestconsulting вы имеете в виду и что именно хотите сделать?"
+
     async def _process_knowledge_only(
         self, db: AsyncSession, client_id: str, channel: str, message: str,
         group: str | None, history: list[dict], start_time: float, session_id: str,
     ) -> dict:
-        """Безопасный режим: БД, правила и поиск по локальной KB; никаких LLM/веб-вызовов."""
-        # The message immediately following the standard greeting is treated as
-        # identification (organization/name), not as a knowledge-base question.
-        last_message = history[-1] if history else None
-        if last_message and last_message.get("role") == "assistant" and last_message.get("content") == IDENTIFICATION_QUESTION:
-            await self._maybe_learn_style(db, client_id, message)
-            detected_group = await self._detect_group_advanced(db, message)
-            if not group:
-                group = detected_group or "B"
-                await self.dialog.set_client_group(db, client_id, group)
-            name = self._extract_name(message)
-            response_text = f"Спасибо, {name}! Рад знакомству. Чем могу помочь?" if name else "Спасибо! Рад знакомству. Чем могу помочь?"
+        """Локальный сценарный агент: клиентская база знаний, поддержка и заявки без LLM/Web."""
+        if group == "A" or not group:
+            group = "B"
+            await self.dialog.set_client_group(db, client_id, group)
+
+        # Internal personal block V is retained as C for compatibility with the DB.
+        if group == "C":
+            response_text = "Я на связи. Расскажите, чем могу помочь."
             await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
             await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
-            return {
-                "response": response_text,
-                "model_used": "system",
-                "processing_time": round(time.time() - start_time, 3),
-                "session_id": session_id,
-                "group": group,
-                "requires_identification": False,
-            }
-
-        if not group:
-            if not history:
-                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", IDENTIFICATION_QUESTION)
-                return {
-                    "response": IDENTIFICATION_QUESTION,
-                    "model_used": "system",
-                    "processing_time": round(time.time() - start_time, 3),
-                    "session_id": session_id,
-                    "group": None,
-                    "requires_identification": True,
-                }
-            group = await self._detect_group_advanced(db, message)
-            if not group:
-                group = "B"
-            await self.dialog.set_client_group(db, client_id, group)
+            return {"response": response_text, "model_used": "system", "processing_time": round(time.time()-start_time,3), "session_id": session_id, "group": "C"}
 
         await self._maybe_learn_style(db, client_id, message)
 
-        # Keep the existing document-verification workflow for Group A.
-        pending_doc = await self.dialog.get_pending_document(db, client_id)
-        if pending_doc:
-            if message.strip().lower() in ["да", "yes", "подтверждаю", "верно"]:
-                res = await self.founder.save_founder_knowledge(
-                    db, pending_doc["text"],
-                    title=f"Документ от группы А: {pending_doc.get('filename') or 'без файла'}",
-                )
-                await self.dialog.clear_pending_document(db, client_id)
-                if res.get("success"):
-                    response_text = f"Документ подтверждён и сохранён в базу знаний. ID: {res['id']}."
-                else:
-                    response_text = f"Не удалось сохранить документ: {res.get('error', 'ошибка базы данных')}"
+        # Pending contact collection can be completed in separate turns.
+        from app.services.escalation_service import create_escalation, EscalationPriority
+        pending = await self.dialog.get_pending_escalation(db, client_id)
+        if pending:
+            saved_contact = pending.get("contact") or {}
+            extracted = self._extract_client_contact(message)
+            # Не затираем ранее полученный телефон/email пустыми значениями следующего сообщения.
+            contact = {**saved_contact, **{k: v for k, v in extracted.items() if v}}
+            goal = (pending.get("goal") or "").strip()
+            clean_message = self._strip_contact_from_text(message)
+            if not self._has_specific_lead_goal(goal):
+                goal = self._lead_goal_from_history(history, clean_message)
+            if not self._has_specific_lead_goal(goal):
+                goal = ""
+            if not (contact.get("phone") or contact.get("email")):
+                await self.dialog.set_pending_escalation(db, client_id, {**pending, "goal": goal, "contact": contact})
+                response_text = "Оставьте, пожалуйста, телефон или email для связи. Имя указывать необязательно."
                 await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
                 await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
-                return {
-                    "response": response_text, "model_used": "system",
-                    "processing_time": round(time.time() - start_time, 3),
-                    "session_id": session_id, "group": group,
-                }
-            await self.dialog.clear_pending_document(db, client_id)
+                return {"response": response_text, "model_used": "system", "processing_time": round(time.time()-start_time,3), "session_id": session_id, "group": group, "awaiting_contacts": True}
+            if not self._has_specific_lead_goal(goal):
+                await self.dialog.set_pending_escalation(db, client_id, {**pending, "goal": "", "contact": contact})
+                response_text = "Контакт получил. Кратко уточните, пожалуйста, цель обращения — какая услуга или задача нужна?"
+                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
+                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
+                return {"response": response_text, "model_used": "system", "processing_time": round(time.time()-start_time,3), "session_id": session_id, "group": group, "awaiting_goal": True}
 
-        # Escalations are deterministic business rules and remain available without an LLM.
-        from app.services.escalation_service import detect_escalation, create_escalation, EscalationPriority
-        pending_escalation = await self.dialog.get_pending_escalation(db, client_id)
-        if pending_escalation:
-            await self.dialog.set_client_contacts(db, client_id, {"info": message, "provided_at": time.time()})
+            await self.dialog.set_client_contacts(db, client_id, {
+                "phone": contact.get("phone", ""), "email": contact.get("email", ""),
+                "goal": goal, "provided_at": time.time(),
+            })
             await self.dialog.clear_pending_escalation(db, client_id)
-            previous_user_messages = [h["content"] for h in history[-5:] if h["role"] == "user"]
-            context_summary = " | ".join(previous_user_messages)[:400] if previous_user_messages else "Запрос через чат-бот"
+            client_name = self._optional_name_from_history(history, message)
+            contact_text = (
+                f"Имя: {client_name or 'не указано'}\n"
+                f"Телефон: {contact.get('phone') or 'не указан'}\n"
+                f"Email: {contact.get('email') or 'не указан'}"
+            )
             esc = await create_escalation(
                 db=db, session_id=session_id, client_id=client_id, channel=channel,
-                trigger_reason=pending_escalation["reason"],
-                trigger_message=context_summary,
-                context_summary=f"Потребность клиента: {context_summary}",
-                recommendation=f"Контакты для связи: {message[:200]}",
-                priority=EscalationPriority(pending_escalation["priority"]),
-                group=pending_escalation["group"],
+                trigger_reason=pending.get("reason") or "Запрос связи с руководителем / индивидуальной услуги",
+                trigger_message=goal[:1000], context_summary=f"Цель обращения: {goal[:900]}",
+                recommendation=contact_text,
+                priority=EscalationPriority.HIGH, group=group,
             )
-            response_text = "Спасибо! Контакты сохранены, запрос передан руководителю."
+            sent = getattr(esc, "notification_sent", None)
+            if not isinstance(sent, dict) or not any(sent.values()):
+                response_text = "Заявка сохранена, но уведомления руководителю не доставлены. Контакт и цель обращения сохранены."
+            elif all(sent.get(channel_name, False) for channel_name in ("telegram", "max")):
+                response_text = "Спасибо! Заявка передана руководителю в Telegram и MAX."
+            else:
+                delivered = "Telegram" if sent.get("telegram") else "MAX"
+                missing = "MAX" if sent.get("telegram") else "Telegram"
+                response_text = f"Заявка зарегистрирована. Уведомление доставлено в {delivered}; доставка в {missing} не подтверждена."
             await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
             await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="escalation", tokens_used=0)
-            return {
-                "response": response_text, "model_used": "escalation",
-                "processing_time": round(time.time() - start_time, 3),
-                "session_id": session_id, "group": group,
-                "escalation": True, "escalation_id": esc.id,
-            }
+            return {"response": response_text, "model_used": "escalation", "processing_time": round(time.time()-start_time,3), "session_id": session_id, "group": group, "escalation": True, "escalation_id": esc.id}
 
-        needs_escalation, escalation_reason, escalation_priority = (False, "", None)
-        if group != "FOUNDER":
-            needs_escalation, escalation_reason, escalation_priority = detect_escalation(message, group or "B")
-        if needs_escalation:
-            contacts = await self.dialog.get_client_contacts(db, client_id)
-            if not contacts or not contacts.get("info"):
-                await self.dialog.set_pending_escalation(db, client_id, {
-                    "reason": escalation_reason,
-                    "priority": escalation_priority.value,
-                    "group": group,
-                })
-                response_text = "Ваш запрос требует внимания руководителя. Оставьте контакты для связи (имя, телефон или email)."
+        # Direct manager/order request: ask only for missing fields.
+        if self._is_lead_request(message):
+            goal = self._lead_goal_from_history(history, message)
+            contact = self._extract_client_contact(message)
+            has_goal = self._has_specific_lead_goal(goal)
+            has_contact = bool(contact.get("phone") or contact.get("email"))
+            pending_data = {
+                "reason": "Клиент запросил связь с руководителем или индивидуальную услугу",
+                "priority": EscalationPriority.HIGH.value, "group": group,
+                "goal": goal if has_goal else "", "contact": contact,
+            }
+            if not (has_contact and has_goal):
+                await self.dialog.set_pending_escalation(db, client_id, pending_data)
+                price_note = self._lead_price_note(goal) if has_goal else ""
+                if not has_contact and not has_goal:
+                    response_text = "Конечно. Оставьте, пожалуйста, телефон или email и кратко напишите, какая услуга или задача вас интересует. Имя указывать необязательно."
+                elif not has_contact:
+                    response_text = (price_note + "\n\n" if price_note else "") + "Чтобы руководитель связался с вами, оставьте, пожалуйста, телефон или email. Имя указывать необязательно."
+                else:
+                    response_text = "Контакт получил. Кратко уточните, пожалуйста, цель обращения — какая услуга или задача нужна?"
                 await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
                 await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
-                return {
-                    "response": response_text, "model_used": "system",
-                    "processing_time": round(time.time() - start_time, 3),
-                    "session_id": session_id, "group": group,
-                    "awaiting_contacts": True,
-                }
+                return {"response": response_text, "model_used": "system", "processing_time": round(time.time()-start_time,3), "session_id": session_id, "group": group, "awaiting_contacts": not has_contact, "awaiting_goal": not has_goal}
 
-        # Knowledge ingestion remains local and does not require GPT.
-        if self._is_remember_request(message):
-            content = self._extract_remember_content(message)
-            if self._references_document(message):
-                last_doc = await self.dialog.get_last_document(db, client_id)
-                if last_doc and last_doc.get("text"):
-                    content = last_doc["text"]
-            if group == "FOUNDER":
-                res = await self.founder.save_founder_knowledge(db, content)
-                response_text = (
-                    f"Знание сохранено в базу. ID: {res['id']}."
-                    if res.get("success") else f"Не удалось сохранить знание: {res.get('error', 'ошибка базы данных')}"
-                )
-            elif group == "A":
-                await self.dialog.set_pending_document(db, client_id, {"text": content, "filename": None})
-                response_text = "Это официальный подписанный документ? Ответьте «да» для подтверждения сохранения в базу знаний."
+            await self.dialog.set_client_contacts(db, client_id, {
+                "phone": contact.get("phone", ""), "email": contact.get("email", ""),
+                "goal": goal, "provided_at": time.time(),
+            })
+            client_name = self._optional_name_from_history(history, message)
+            recommendation = (
+                f"Имя: {client_name or 'не указано'}\n"
+                f"Телефон: {contact.get('phone') or 'не указан'}\n"
+                f"Email: {contact.get('email') or 'не указан'}"
+            )
+            esc = await create_escalation(
+                db=db, session_id=session_id, client_id=client_id, channel=channel,
+                trigger_reason=pending_data["reason"], trigger_message=goal[:1000],
+                context_summary=f"Цель обращения: {goal[:900]}",
+                recommendation=recommendation,
+                priority=EscalationPriority.HIGH, group=group,
+            )
+            sent = getattr(esc, "notification_sent", None)
+            if not isinstance(sent, dict) or not any(sent.values()):
+                response_text = "Заявка сохранена, но уведомления руководителю не доставлены. Контакт и цель обращения сохранены."
+            elif all(sent.get(channel_name, False) for channel_name in ("telegram", "max")):
+                response_text = "Спасибо! Заявка передана руководителю в Telegram и MAX."
             else:
-                response_text = "Пополнять базу знаний могут основатель и уполномоченные участники группы А с подтверждением документа."
+                delivered = "Telegram" if sent.get("telegram") else "MAX"
+                missing = "MAX" if sent.get("telegram") else "Telegram"
+                response_text = f"Заявка зарегистрирована. Уведомление доставлено в {delivered}; доставка в {missing} не подтверждена."
             await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-            await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="system", tokens_used=0)
-            return {
-                "response": response_text, "model_used": "system",
-                "processing_time": round(time.time() - start_time, 3),
-                "session_id": session_id, "group": group,
-            }
+            await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="escalation", tokens_used=0)
+            return {"response": response_text, "model_used": "escalation", "processing_time": round(time.time()-start_time,3), "session_id": session_id, "group": group, "escalation": True, "escalation_id": esc.id}
 
-        # A few operational commands remain available without model generation.
+        # Founder-only knowledge maintenance and administrative commands.
         if group == "FOUNDER":
-            cmd, arg = self.founder.parse_command(message)
             if self._is_who_am_i(message):
                 response_text = "Вы — Павлов Вадим Геннадьевич, основатель и руководитель Bestconsulting."
-            elif cmd == "/задача":
-                if not arg:
-                    response_text = "Укажите текст поручения. Пример: /задача проверить базу знаний."
-                else:
-                    res = await self.founder.create_task(db, arg[:200], arg)
-                    response_text = f"Поручение создано: {res['title']} (ID: {res['id']})." if res.get("success") else f"Не удалось создать поручение: {res.get('error', 'ошибка БД')}"
-            elif cmd == "/отчет":
-                stats = await self.founder.get_stats(db)
-                response_text = (
-                    f"Отчёт базы (без GPT):\n"
-                    f"Контакты: {stats.get('total_clients', 0)}\n"
-                    f"По группам: {stats.get('by_group', {})}\n"
-                    f"По каналам: {stats.get('by_channel', {})}\n"
-                    f"Эскалаций за неделю: {stats.get('escalations_week', 0)}\n"
-                    f"Записей в базе знаний: {stats.get('knowledge_items', 0)}"
-                )
-            elif cmd == "/база":
-                if not arg:
-                    response_text = "Укажите текст для сохранения. Пример: /база Новый тариф — 35 000 руб."
-                else:
-                    res = await self.founder.save_founder_knowledge(db, arg)
-                    response_text = f"Запись сохранена в базу. ID: {res['id']}." if res.get("success") else f"Ошибка сохранения: {res.get('error', 'ошибка БД')}"
-            elif cmd == "/подписчики":
-                stats = await self.founder.get_stats(db)
-                by_ch = stats.get("by_channel", {})
-                response_text = f"Подписчики: Telegram — {by_ch.get('telegram', 0)}, MAX — {by_ch.get('max', 0)}, всего — {stats.get('total_clients', 0)}."
-            elif cmd == "/контакты":
-                filter_group = arg.strip() if arg else ""
-                sql = text("SELECT client_id, channel, client_group FROM clients WHERE (:g = '' OR client_group = :g) ORDER BY created_at DESC LIMIT 20")
-                result = await db.execute(sql, {"g": filter_group})
-                rows = result.mappings().all()
-                response_text = "Контакты:\n" + "\n".join(
-                    f"• {r['client_id']} | {r['channel']} | группа: {r['client_group'] or '—'}" for r in rows
-                ) if rows else "Контакты не найдены."
-            elif cmd == "/ютуб":
-                response_text = "Интеграция YouTube пока не настроена."
-            elif cmd == "/дзен_стоп":
-                response_text = await dzen_service.stop_series(db)
-            elif cmd == "/дзен_статус":
-                response_text = await dzen_service.status_series(db)
-            elif cmd == "/дубай_стоп":
-                response_text = await dubai_jobs_service.stop_daily_posts(db)
-            elif cmd == "/дубай_статус":
-                response_text = await dubai_jobs_service.status_daily_posts(db)
-            elif cmd in {"/дзен_старт", "/дубай_старт", "/дубай_тест", "/дзен_тест", "/статья", "/доклад", "/медиа"}:
-                response_text = (
-                    "Эта функция сейчас недоступна. Сохранённые материалы, база знаний и настройки расписания остаются на месте."
-                )
-            elif cmd in {"/помощь", "/help", "/start"}:
-                response_text = (
-                    "Здравствуйте! Я высокотехнологичный сотрудник Bestconsulting. "
-                    "Могу помочь с информацией компании, сохранёнными материалами и вашими вопросами. "
-                    "Уточните, пожалуйста, из какой вы организации и как к вам обращаться?"
-                )
+            elif self._is_remember_request(message):
+                content = self._extract_remember_content(message)
+                res = await self.founder.save_founder_knowledge(db, content)
+                response_text = f"Знание сохранено в базу. ID: {res['id']}." if res.get("success") else f"Не удалось сохранить знание: {res.get('error', 'ошибка базы данных')}"
+            elif message.strip().lower() in {"/ютуб", "ютуб", "видео"}:
+                response_text = "YouTube Bestconsulting: https://www.youtube.com/@VBESTconsulting"
+            elif message.strip().lower() in {"/помощь", "/help", "/start"}:
+                response_text = IDENTIFICATION_QUESTION
             else:
                 response_text = None
         else:
             response_text = None
 
-        # If a question refers to the last uploaded document, search its extracted text locally.
-        if not response_text and self._references_document(message):
+        # A user asking for entertainment gets the requested channel without a sales pitch.
+        t = message.lower()
+        if response_text is None and any(x in t for x in ("скучно", "смешные видео", "посмотреть видео", "ютуб", "youtube")):
+            response_text = "Вот YouTube Bestconsulting: https://www.youtube.com/@VBESTconsulting"
+
+        # User refers to a file they sent earlier.
+        if response_text is None and self._references_document(message):
             last_doc = await self.dialog.get_last_document(db, client_id)
             if last_doc and last_doc.get("text"):
                 doc_text = last_doc["text"]
-                words = [w.lower().strip(".,!?():;«»\"'") for w in message.split()]
-                keywords = [w for w in words if len(w) >= 4 and w not in STOPWORDS][:8]
-                lines = [line.strip() for line in doc_text.splitlines() if line.strip()]
-                matched = [line for line in lines if any(k in line.lower() for k in keywords)] if keywords else []
-                excerpt = "\n".join(matched[:20]) if matched else doc_text[:3000]
-                response_text = f"Вот что удалось найти в документе:\n\n{excerpt[:5000]}"
+                response_text = "Вот информация из загруженного документа:\n\n" + doc_text[:4500]
 
-        # Lexical full-text lookup in verified knowledge items. No embeddings or web search.
-        if not response_text:
-            knowledge_text = await self._fetch_knowledge(db, message, group)
-            if knowledge_text:
-                response_text = (
-                    "Найдены совпадения в подтверждённой базе знаний. Ниже приведены фрагменты "
-                    "исходных записей без генеративной переработки:\n\n" + knowledge_text
-                )
+        if response_text is None and self._is_public_identity_question(message):
+            t_identity = message.lower().replace("ё", "е")
+            if "ты меня знаешь" in t_identity or "ты меня узнаешь" in t_identity or "ты меня помнишь" in t_identity or "узнаешь меня" in t_identity or "помнишь меня" in t_identity:
+                response_text = "Я не хочу угадывать личные данные по переписке. Я — виртуальный сотрудник Bestconsulting и помогу с услугами и продуктами компании."
             else:
-                response_text = (
-                    "Пока не нашёл точной информации по вашему вопросу. "
-                    "Уточните, пожалуйста, название услуги, проекта или организации, о которых идёт речь."
-                )
+                response_text = "Я — виртуальный сотрудник Bestconsulting. Помогаю с услугами компании и поддержкой Create Studio, Cinema Studio, Avatar Studio и SmartBestMemo."
+
+        if response_text is None:
+            client_answer = await self._fetch_client_knowledge(db, message)
+            response_text = client_answer or self._client_fallback(message)
 
         await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
         await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text, model_used="knowledge-only", tokens_used=0)
         return {
-            "response": response_text,
-            "model_used": "knowledge-only",
-            "processing_time": round(time.time() - start_time, 3),
-            "session_id": session_id,
-            "group": group,
-            "llm_disabled": True,
+            "response": response_text, "model_used": "knowledge-only",
+            "processing_time": round(time.time()-start_time,3), "session_id": session_id,
+            "group": group, "llm_disabled": True,
         }
 
     # ---------- Основной обработчик ----------
@@ -712,13 +779,16 @@ class ChatService:
             # This is a deterministic response and does not call any external model.
             if not is_founder:
                 extra_data = dict(client.extra_data or {})
-                if not extra_data.get("bestconsulting_welcome_sent"):
+                if group == "A" or not group:
+                    group = "B"
+                    await self.dialog.set_client_group(db, client_id, group)
+                if not extra_data.get("bestconsulting_welcome_sent_v2"):
                     await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
                     await self.dialog.save_message(
                         db, session_id, client_id, channel, "assistant", IDENTIFICATION_QUESTION,
                         model_used="system", tokens_used=0,
                     )
-                    extra_data["bestconsulting_welcome_sent"] = True
+                    extra_data["bestconsulting_welcome_sent_v2"] = True
                     client.extra_data = extra_data
                     flag_modified(client, "extra_data")
                     await db.commit()
@@ -731,294 +801,13 @@ class ChatService:
                         "requires_identification": True,
                     }
 
-            if not settings.LLM_ENABLED:
+            if group != "FOUNDER" or not settings.LLM_ENABLED:
                 return await self._process_knowledge_only(
                     db, client_id, channel, message, group, history, start_time, session_id
                 )
 
             if group == "FOUNDER":
                 return await self._process_founder(db, client_id, channel, message, history, start_time, session_id)
-
-            if not group:
-                if not history:
-                    await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-                    await self.dialog.save_message(
-                        db, session_id, client_id, channel, "assistant", IDENTIFICATION_QUESTION
-                    )
-                    return {
-                        "response": IDENTIFICATION_QUESTION,
-                        "model_used": "system",
-                        "processing_time": round(time.time() - start_time, 3),
-                        "session_id": session_id,
-                        "group": None,
-                        "requires_identification": True,
-                    }
-
-                group = await self._detect_group_advanced(db, message)
-                if group:
-                    await self.dialog.set_client_group(db, client_id, group)
-                    logger.info(f"[Chat] Клиент {client_id} → Группа {group}")
-                else:
-                    group = "B"
-                    await self.dialog.set_client_group(db, client_id, group)
-                    logger.info(f"[Chat] Клиент {client_id} → Группа B (по умолчанию)")
-
-            await self._maybe_learn_style(db, client_id, message)
-
-            pending_doc = await self.dialog.get_pending_document(db, client_id)
-            if pending_doc:
-                if message.strip().lower() in ["да", "yes", "подтверждаю", "верно"]:
-                    res = await self.founder.save_founder_knowledge(
-                        db, pending_doc["text"],
-                        title=f"Документ от группы А: {pending_doc.get('filename') or 'без файла'}"
-                    )
-                    try:
-                        await db.execute(text("""
-                            UPDATE knowledge_items 
-                            SET tags = array_append(tags, 'группа_а_подписано') 
-                            WHERE id = :kid
-                        """), {"kid": res["id"]})
-                        await db.commit()
-                    except Exception:
-                        await db.rollback()
-
-                    await self.dialog.clear_pending_document(db, client_id)
-                    response_text = (
-                        f"✅ Документ верифицирован и сохранён (ID: {res['id']}). "
-                        f"Версия: v1. Дата: {datetime.now().strftime('%Y-%m-%d')}."
-                    )
-                    await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-                    await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text)
-                    return {
-                        "response": response_text, "model_used": "system",
-                        "processing_time": round(time.time() - start_time, 3),
-                        "session_id": session_id, "group": "A",
-                    }
-                else:
-                    await self.dialog.clear_pending_document(db, client_id)
-
-            if self._is_remember_request(message):
-                content = self._extract_remember_content(message)
-
-                if self._references_document(message):
-                    last_doc = await self.dialog.get_last_document(db, client_id)
-                    if last_doc and last_doc.get("text"):
-                        content = last_doc["text"]
-
-                if group == "A":
-                    await self.dialog.set_pending_document(db, client_id, {"text": content, "filename": None})
-                    response_text = "Это официальный подписанный документ для базы знаний? Ответьте «да» для подтверждения."
-                else:
-                    response_text = (
-                        "База знаний пополняется только по официально подтверждённым документам "
-                        "от партнёров группы А или поручениям основателя."
-                    )
-                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-                await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text)
-                return {
-                    "response": response_text, "model_used": "system",
-                    "processing_time": round(time.time() - start_time, 3),
-                    "session_id": session_id, "group": group,
-                }
-
-            if group == "A" and len(message) > 50:
-                return await self._handle_group_a_document(db, client_id, channel, message, history, start_time, session_id)
-
-            pending = await self.dialog.get_pending_escalation(db, client_id)
-            if pending:
-                contacts = {"info": message, "provided_at": time.time()}
-                await self.dialog.set_client_contacts(db, client_id, contacts)
-                await self.dialog.clear_pending_escalation(db, client_id)
-
-                context_msgs = [h["content"] for h in history[-5:] if h["role"] == "user"]
-                context_summary = " | ".join(context_msgs)[:400] if context_msgs else "Запрос через чат-бот"
-
-                from app.services.escalation_service import create_escalation, EscalationPriority
-                esc = await create_escalation(
-                    db=db,
-                    session_id=session_id,
-                    client_id=client_id,
-                    channel=channel,
-                    trigger_reason=pending["reason"],
-                    trigger_message=context_summary,
-                    context_summary=f"Потребность клиента: {context_summary}",
-                    recommendation=f"Контакты для связи: {message[:200]}",
-                    priority=EscalationPriority(pending["priority"]),
-                    group=pending["group"],
-                )
-
-                response_text = (
-                    "Спасибо! Ваш запрос принят, я всё рассчитаю и мы обязательно с вами свяжемся. "
-                    "Информация с вашими контактами передана руководителю."
-                )
-
-                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-                await self.dialog.save_message(
-                    db, session_id, client_id, channel, "assistant", response_text,
-                    model_used="escalation", tokens_used=0
-                )
-
-                return {
-                    "response": response_text,
-                    "model_used": "escalation",
-                    "processing_time": round(time.time() - start_time, 3),
-                    "session_id": session_id,
-                    "group": pending["group"],
-                    "escalation": True,
-                    "escalation_id": esc.id,
-                }
-
-            from app.services.escalation_service import detect_escalation, create_escalation, EscalationPriority
-
-            needs_esc, reason, priority = detect_escalation(message, group or "B")
-
-            if needs_esc:
-                contacts = await self.dialog.get_client_contacts(db, client_id)
-
-                if not contacts or not contacts.get("info"):
-                    await self.dialog.set_pending_escalation(db, client_id, {
-                        "reason": reason,
-                        "priority": priority.value,
-                        "group": group
-                    })
-                    await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-
-                    response_text = (
-                        "Ваш запрос требует внимания руководителя. "
-                        "Оставьте, пожалуйста, ваши контакты для связи (имя, телефон или email)."
-                    )
-                    await self.dialog.save_message(
-                        db, session_id, client_id, channel, "assistant", response_text,
-                        model_used="system", tokens_used=0
-                    )
-
-                    return {
-                        "response": response_text,
-                        "model_used": "system",
-                        "processing_time": round(time.time() - start_time, 3),
-                        "session_id": session_id,
-                        "group": group,
-                        "awaiting_contacts": True,
-                    }
-
-                context_msgs = [h["content"] for h in history[-5:] if h["role"] == "user"]
-                context_summary = " | ".join(context_msgs)[:400] if context_msgs else "Запрос через чат-бот"
-
-                esc = await create_escalation(
-                    db=db,
-                    session_id=session_id,
-                    client_id=client_id,
-                    channel=channel,
-                    trigger_reason=reason,
-                    trigger_message=message,
-                    context_summary=f"Потребность: {context_summary}",
-                    recommendation=f"Контакты клиента: {contacts.get('info', 'Нет')[:200]}",
-                    priority=priority,
-                    group=group,
-                )
-
-                response_text = (
-                    "Ваш запрос требует внимания руководителя. "
-                    "Информация передана. Ожидайте ответа."
-                )
-
-                await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-                await self.dialog.save_message(
-                    db, session_id, client_id, channel, "assistant", response_text,
-                    model_used="escalation", tokens_used=0
-                )
-
-                return {
-                    "response": response_text,
-                    "model_used": "escalation",
-                    "processing_time": round(time.time() - start_time, 3),
-                    "session_id": session_id,
-                    "group": group,
-                    "escalation": True,
-                    "escalation_id": esc.id,
-                }
-
-            await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-            history = await self.dialog.get_history(db, session_id, limit=10)
-
-            client_style = await self.dialog.get_client_style(db, client_id)
-            name_hint = f"Обращайся к собеседнику по имени: {client_style['name']}. " if client_style.get("name") else ""
-
-            if group == "C":
-                system_msg = self.system_prompt + "\n\n" + GROUP_CONTEXT["C"] + name_hint
-                messages = [{"role": "system", "content": system_msg}]
-                for h in history:
-                    messages.append({"role": h["role"], "content": h["content"]})
-                messages.append({"role": "user", "content": message})
-
-                response_text = await self._generate_creative(messages)
-                model_used = "deepseek/deepseek-chat"
-
-                await self.dialog.save_message(
-                    db, session_id, client_id, channel, "assistant", response_text,
-                    model_used=model_used
-                )
-                return {
-                    "response": response_text,
-                    "model_used": model_used,
-                    "processing_time": round(time.time() - start_time, 3),
-                    "session_id": session_id,
-                    "group": group,
-                }
-
-            document_context = ""
-            if self._references_document(message):
-                last_doc = await self.dialog.get_last_document(db, client_id)
-                if last_doc and last_doc.get("text"):
-                    document_context = (
-                        f"Ранее присланный документ «{last_doc.get('filename', '')}» "
-                        f"(используй для ответа на текущий вопрос):\n\n{last_doc['text'][:8000]}"
-                    )
-
-            knowledge_text = await self._fetch_knowledge(db, message, group)
-
-            system_msg = self.system_prompt + "\n\n" + GROUP_CONTEXT.get(group, "") + name_hint
-            system_msg += (
-                "\n\nВАЖНО: сначала отвечай на основе предоставленной базы знаний (см. ниже) и текущих правил. "
-                "Если в базе знаний ответа нет, но вопрос требует АКТУАЛЬНОЙ информации из интернета "
-                "(новости, текущие события, курсы, цены, статусы и т.п.) — используй инструмент web_search, "
-                "а не выдумывай факты. Если вопрос не связан с интернетом и данных просто нет в базе — "
-                "ответь 'Нет данных.' Никогда не выдумывай факты, цены или обещания от имени компании."
-            )
-
-            messages = [{"role": "system", "content": system_msg}]
-            if document_context:
-                messages.append({"role": "system", "content": document_context})
-            if knowledge_text:
-                messages.append({"role": "system", "content": knowledge_text})
-            for h in history:
-                messages.append({"role": h["role"], "content": h["content"]})
-            messages.append({"role": "user", "content": message})
-
-            try:
-                result = await self._generate_with_search(messages, provider="openai", temperature=0.2)
-                response_text = result["content"]
-                model_used = result.get("model", "openai")
-                tokens = result.get("tokens_prompt", 0) + result.get("tokens_completion", 0)
-            except Exception as e:
-                logger.error(f"[Chat] LLM ошибка: {e}")
-                response_text = f"Ошибка LLM: {str(e)[:200]}"
-                model_used = "error"
-                tokens = 0
-
-            await self.dialog.save_message(
-                db, session_id, client_id, channel, "assistant", response_text,
-                model_used=model_used, tokens_used=tokens
-            )
-
-            return {
-                "response": response_text,
-                "model_used": model_used,
-                "processing_time": round(time.time() - start_time, 3),
-                "session_id": session_id,
-                "group": group,
-                "requires_identification": False,
-            }
 
         except Exception as e:
             try:
@@ -1096,7 +885,7 @@ class ChatService:
 
             if cmd == "/ютуб":
                 return {
-                    "response": "📺 YouTube-канал:\n• Статус: интеграция в разработке\n• Для подключения статистики необходим API-ключ YouTube Data API\n• Контент-план формируется по запросу.",
+                    "response": "YouTube Bestconsulting: https://www.youtube.com/@VBESTconsulting",
                     "model_used": "system", "session_id": session_id, "group": "FOUNDER"
                 }
 
@@ -1389,157 +1178,86 @@ class ChatService:
                 pass
             raise
 
-    async def _handle_group_a_document(self, db, client_id, channel, message, history, start_time, session_id):
-        try:
-            last_bot = None
-            for h in reversed(history):
-                if h["role"] == "assistant":
-                    last_bot = h["content"]
-                    break
-
-            if last_bot and "подписанный документ" in last_bot and message.lower() in ["да", "yes", "подтверждаю", "верно"]:
-                prev_msg = None
-                for h in reversed(history):
-                    if h["role"] == "user" and h["content"] != message:
-                        prev_msg = h["content"]
-                        break
-
-                if prev_msg:
-                    res = await self.founder.save_founder_knowledge(db, prev_msg, title="Документ от группы А (верифицирован)")
-                    try:
-                        await db.execute(text("""
-                            UPDATE knowledge_items 
-                            SET tags = array_append(tags, 'группа_а_подписано') 
-                            WHERE id = :kid
-                        """), {"kid": res["id"]})
-                        await db.commit()
-                    except Exception:
-                        await db.rollback()
-
-                    return {
-                        "response": f"✅ Документ верифицирован и сохранён (ID: {res['id']}). Версия: v1. Дата: {datetime.now().strftime('%Y-%m-%d')}.",
-                        "model_used": "system",
-                        "processing_time": round(time.time() - start_time, 3),
-                        "session_id": session_id,
-                        "group": "A",
-                    }
-
-            response_text = (
-                "Получена информация, которая может являться документом. "
-                "Для верификации требуется подтверждение: это подписанный документ? "
-                "Ответьте 'да' для сохранения или уточните детали."
-            )
-            await self.dialog.save_message(db, session_id, client_id, channel, "user", message)
-            await self.dialog.save_message(db, session_id, client_id, channel, "assistant", response_text)
-
-            return {
-                "response": response_text,
-                "model_used": "system",
-                "processing_time": round(time.time() - start_time, 3),
-                "session_id": session_id,
-                "group": "A",
-                "awaiting_verification": True,
-            }
-        except Exception as e:
-            try:
-                await db.rollback()
-            except Exception:
-                pass
-            raise
-
     def _detect_group(self, text: str):
-        t = text.lower()
-        for org in GROUP_A_ORGS:
-            if org in t:
-                return "A"
-        for grp, keywords in GROUP_KEYWORDS.items():
-            for kw in keywords:
-                if kw in t:
-                    return grp
-        return None
+        return "B"
 
     async def _detect_group_advanced(self, db: AsyncSession, message_text: str) -> str:
-        t = message_text.lower()
-        for org in GROUP_A_ORGS:
-            if org in t:
-                return "A"
-        for kw in GROUP_KEYWORDS["C"]:
-            if kw in t:
-                return "C"
-        for kw in GROUP_KEYWORDS["B"]:
-            if kw in t:
-                return "B"
-        try:
-            sql = text("""
-                SELECT title, tags 
-                FROM knowledge_items 
-                WHERE verified = true 
-                  AND tags @> '["группа_а"]'
-                  AND (title ILIKE :q OR original_content ILIKE :q)
-                LIMIT 1
-            """)
-            result = await db.execute(sql, {"q": f"%{message_text[:50]}%"})
-            row = result.mappings().first()
-            if row:
-                return "A"
-        except Exception as e:
-            logger.warning(f"[Chat] Поиск организации: {e}")
-            await db.rollback()
-        return None
+        # Block A is retired. Personal block V is assigned explicitly by the owner.
+        return "B"
 
     async def _fetch_knowledge(self, db: AsyncSession, query: str, group: str) -> str:
+        """Search the bundled verified knowledge pack first, then legacy verified DB rows."""
         try:
-            raw_words = [w.strip(".,!?:;()\"'«»").lower() for w in query.split()]
-            keywords = [w for w in raw_words if len(w) >= 3 and w not in STOPWORDS]
+            kb_path = Path(__file__).resolve().parents[1] / "knowledge" / "bestconsulting_kb.json"
+            entries = []
+            if kb_path.exists():
+                payload = json.loads(kb_path.read_text(encoding="utf-8"))
+                entries = payload.get("items", [])
+            q = query.lower().replace("ё", "е")
+            q_words = [w.strip(".,!?:;()\\\"'«»") for w in re.findall(r"[а-яёa-z0-9@._+-]+", q)]
+            q_words = [w for w in q_words if len(w) >= 3 and w not in STOPWORDS]
+            scored = []
+            for entry in entries:
+                if entry.get("block") != "B":
+                    continue
+                title = (entry.get("title") or "").lower().replace("ё", "е")
+                content = (entry.get("content") or "").lower().replace("ё", "е")
+                keys = [str(x).lower().replace("ё", "е") for x in entry.get("keywords", [])]
+                haystack = " ".join([title, content, " ".join(keys)])
+                score = sum(4 for k in keys if k and k in q)
+                score += sum(1 for word in q_words if word in haystack)
+                score += sum(2 for word in q_words if word in title)
+                if score > 0:
+                    scored.append((score, entry))
+            if scored:
+                scored.sort(key=lambda x: x[0], reverse=True)
+                answers = []
+                for _, entry in scored[:2]:
+                    answer = (entry.get("content") or "").strip()
+                    if answer and answer not in answers:
+                        answers.append(answer)
+                return "\n\n".join(answers)
 
-            if not keywords:
-                keywords = [query.strip()[:50]] if query.strip() else []
-            if not keywords:
-                return ""
-
-            keywords = keywords[:8]
-
-            conditions = []
-            params = {}
-            for i, kw in enumerate(keywords):
-                conditions.append(f"(title ILIKE :kw{i} OR original_content ILIKE :kw{i})")
-                params[f"kw{i}"] = f"%{kw}%"
-            where_clause = " OR ".join(conditions)
-
-            group_tag = f"группа_{group.lower()}" if group else ""
-
-            if group_tag:
+            # Legacy verified records are a fallback; retired block A records are excluded.
+            if q_words:
+                conditions = []
+                params = {}
+                for i, word in enumerate(q_words[:8]):
+                    conditions.append(f"(title ILIKE :kw{i} OR original_content ILIKE :kw{i})")
+                    params[f"kw{i}"] = f"%{word}%"
+                params["a1"] = "%группа_а%"
+                params["a2"] = "%block_a%"
+                params["a3"] = "%группа_a%"
                 sql = text(f"""
-                    SELECT title, original_content, tags 
-                    FROM knowledge_items 
-                    WHERE verified = true AND ({where_clause})
-                    ORDER BY 
-                        CASE WHEN tags @> :group_tag_json THEN 0 ELSE 1 END,
-                        created_at DESC 
-                    LIMIT 5
+                    SELECT title, original_content, tags
+                    FROM knowledge_items
+                    WHERE verified = true
+                      AND ({' OR '.join(conditions)})
+                      AND COALESCE(CAST(tags AS TEXT), '') NOT ILIKE :a1
+                      AND COALESCE(CAST(tags AS TEXT), '') NOT ILIKE :a2
+                      AND COALESCE(CAST(tags AS TEXT), '') NOT ILIKE :a3
+                      AND COALESCE(CAST(tags AS TEXT), '') NOT ILIKE '%группа_c%'
+                      AND COALESCE(CAST(tags AS TEXT), '') NOT ILIKE '%block_v%'
+                      AND (
+                        COALESCE(CAST(tags AS TEXT), '') ILIKE '%группа_b%'
+                        OR COALESCE(CAST(tags AS TEXT), '') ILIKE '%группа_б%'
+                        OR COALESCE(CAST(tags AS TEXT), '') ILIKE '%block_b%'
+                      )
+                    ORDER BY created_at DESC
+                    LIMIT 3
                 """)
-                params["group_tag_json"] = json.dumps([group_tag])
-            else:
-                sql = text(f"""
-                    SELECT title, original_content, tags 
-                    FROM knowledge_items 
-                    WHERE verified = true AND ({where_clause})
-                    ORDER BY created_at DESC 
-                    LIMIT 5
-                """)
-
-            result = await db.execute(sql, params)
-            rows = result.mappings().all()
-            if not rows:
-                return ""
-
-            parts = []
-            for r in rows:
-                content = r.get('original_content', '') or ''
-                parts.append(f"=== {r['title']} ===\n{content[:1000]}")
-
-            return "\n\n".join(parts) if parts else ""
+                result = await db.execute(sql, params)
+                rows = result.mappings().all()
+                parts = []
+                for row in rows:
+                    title = (row.get("title") or "").strip()
+                    content = (row.get("original_content") or "").strip()
+                    if content:
+                        parts.append(f"{title}: {content[:1800]}")
+                if parts:
+                    return "\n\n".join(parts)
+            return ""
         except Exception as e:
-            logger.warning(f"[Chat] Поиск знаний: {e}")
+            logger.warning(f"[Chat] Локальный поиск знаний: {e}")
             await db.rollback()
             return ""
